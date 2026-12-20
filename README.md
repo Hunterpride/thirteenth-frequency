@@ -1,6 +1,6 @@
 # The Thirteenth Frequency — book preview site
 
-**Live:** https://thirteenth-frequency.onrender.com
+**Live:** https://thirteenth-frequency.onrender.com — every push to `main` redeploys it (Render Blueprint `render.yaml`).
 
 A single static site that lets anyone read *The Thirteenth Frequency* (Book One of the
 Malkin College Mysteries) in their browser, the way opening a PDF does: the front cover
