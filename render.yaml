@@ -1,0 +1,22 @@
+# Render Blueprint — The Thirteenth Frequency (static site, free plan)
+# Push this repo to GitHub/GitLab, then in Render: New → Blueprint → pick the repo → Apply.
+services:
+  - type: web
+    name: thirteenth-frequency
+    runtime: static
+    buildCommand: echo "static site - no build step"
+    staticPublishPath: ./public
+    autoDeployTrigger: commit
+    headers:
+      - path: /vendor/pdfjs/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=3600
+      - path: /reader.css
+        name: Cache-Control
+        value: public, max-age=300
+      - path: /reader.js
+        name: Cache-Control
+        value: public, max-age=300
