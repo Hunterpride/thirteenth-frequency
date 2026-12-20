@@ -46,6 +46,11 @@ const btnFull = $('#btn-fullscreen');
 const iconFull = $('#icon-full');
 
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const coarsePointer = window.matchMedia('(pointer: coarse)');
+let lastLayoutW = 0;
+let layoutPending = false; // true from resize signal until the debounced relayout finishes
+let pendingScroll = false; // a scroll arrived while layoutPending; refresh the indicator after
+let reading = null;        // { pn, fy } — the page/fraction sitting on the reading line
 
 /* ── state ── */
 const state = {
@@ -62,7 +67,7 @@ const state = {
   navTop: -1,
 };
 
-/** @type {Map<number, {pn:number, el:HTMLElement, near:boolean, key:string|null, token:number, task:any, thumb:HTMLButtonElement, thumbImg:HTMLImageElement}>} */
+/** @type {Map<number, {pn:number, el:HTMLElement, near:boolean, key:string|null, token:number, task:any, canvas:HTMLCanvasElement|null, thumb:HTMLButtonElement, thumbImg:HTMLImageElement}>} */
 const pages = new Map();
 
 /* ── helpers ── */
@@ -139,6 +144,22 @@ async function buildPages() {
     el.setAttribute('aria-label', `Page ${pn} of ${state.total}`);
     pageFrag.append(el);
 
+    // One canvas element per story page, created up front and never removed:
+    // swapping/removing the element the finger is touching cancels the browser's
+    // touch gesture mid-scroll or mid-pinch. Redraws reuse this same node, and a
+    // released page just drops its backing store (width/height = 0).
+    let canvas = null;
+    if (pn > 1) {
+      canvas = document.createElement('canvas');
+      canvas.className = 'page-canvas';
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas.setAttribute('role', 'img');
+      canvas.setAttribute('aria-label', `Page ${pn} of ${state.total}`);
+      el.classList.add('is-blank');
+      el.append(canvas);
+    }
+
     const li = document.createElement('li');
     const b = document.createElement('button');
     b.type = 'button';
@@ -156,7 +177,7 @@ async function buildPages() {
     li.append(b);
     thumbFrag.append(li);
 
-    pages.set(pn, { pn, el, near: false, key: null, token: 0, task: null, thumb: b, thumbImg: im });
+    pages.set(pn, { pn, el, near: false, key: null, token: 0, task: null, canvas, thumb: b, thumbImg: im });
   }
 
   pagesEl.append(pageFrag);
@@ -210,22 +231,29 @@ function want(st) {
 
 function release(st) {
   if (st.pn === 1) return; // cover image is cheap; keep it
+  // Drop the backing store but keep the canvas element in the DOM — removing the
+  // element under the operator's finger would abort the active touch gesture.
   st.token++;
   if (st.task) {
     try { st.task.cancel(); } catch { /* already finished */ }
     st.task = null;
   }
   st.key = null;
-  if (st.el.firstChild) st.el.replaceChildren();
+  if (st.canvas && (st.canvas.width || st.canvas.height)) {
+    st.canvas.width = 0;
+    st.canvas.height = 0;
+  }
+  st.el.classList.add('is-blank');
 }
 
 async function renderPage(st) {
   if (!state.ready || !st.near) return;
+  if (pinch) return; // hold crisp re-render until the pinch ends; CSS stretches the current canvas meanwhile
 
   const scale = state.scale;
   const ratio = pixelRatio();
   const key = `${Math.round(scale * 400)}|${ratio}`;
-  if (st.key === key && st.el.firstChild) return;
+  if (st.key === key) return;
 
   const token = ++st.token;
   if (st.task) {
@@ -233,6 +261,7 @@ async function renderPage(st) {
     st.task = null;
   }
 
+  let scratch = null;
   try {
     const pg = await state.doc.getPage(st.pn - 1);
     if (st.token !== token || !st.near) return;
@@ -243,15 +272,14 @@ async function renderPage(st) {
     const px = viewport.width * viewport.height * out * out;
     if (px > MAX_CANVAS_PX) out *= Math.sqrt(MAX_CANVAS_PX / px);
 
-    const canvas = document.createElement('canvas');
-    canvas.className = 'page-canvas';
-    canvas.width = Math.max(1, Math.round(viewport.width * out));
-    canvas.height = Math.max(1, Math.round(viewport.height * out));
-    canvas.setAttribute('role', 'img');
-    canvas.setAttribute('aria-label', `Page ${st.pn} of ${state.total}`);
+    // Render off-screen, then blit into the page's persistent canvas. The visible
+    // canvas is never replaced, so touch gestures targeting it survive a redraw.
+    scratch = document.createElement('canvas');
+    scratch.width = Math.max(1, Math.round(viewport.width * out));
+    scratch.height = Math.max(1, Math.round(viewport.height * out));
 
     const task = pg.render({
-      canvas,
+      canvas: scratch,
       viewport,
       transform: out !== 1 ? [out, 0, 0, out, 0, 0] : undefined,
     });
@@ -260,10 +288,17 @@ async function renderPage(st) {
     if (st.token !== token) return;
 
     st.task = null;
-    st.key = key;
-    if (st.near) st.el.replaceChildren(canvas);
+    if (st.near && st.canvas) {
+      st.canvas.width = scratch.width;
+      st.canvas.height = scratch.height;
+      st.canvas.getContext('2d')?.drawImage(scratch, 0, 0);
+      st.el.classList.remove('is-blank');
+      st.key = key;
+    }
   } catch (err) {
     if (err?.name !== 'RenderingCancelledException') console.warn(`page ${st.pn} failed to render`, err);
+  } finally {
+    if (scratch) { scratch.width = 0; scratch.height = 0; }
   }
 }
 
@@ -335,31 +370,95 @@ function updateZoomUI() {
   btnFit.setAttribute('aria-label', pageFit ? 'Switch to fit width' : 'Switch to fit page');
 }
 
-function applyZoom(mode, { anchor = true } = {}) {
+/* Capture where a screen point sits inside the book so a re-layout can put the
+   exact same spot back under it. Stored as (page, fractional y/x within that page),
+   not as scrollTop, so it survives page size changes. */
+function captureViewPoint(clientX, clientY) {
+  const sr = scroller.getBoundingClientRect();
+  const dx = clamp(clientX - sr.left, 0, scroller.clientWidth);
+  const dy = clamp(clientY - sr.top, 0, scroller.clientHeight);
+  const cy = scroller.scrollTop + dy;
+  const cx = scroller.scrollLeft + dx;
+
+  let st = pages.get(1);
+  for (const cand of pages.values()) {
+    const top = cand.el.getBoundingClientRect().top - sr.top + scroller.scrollTop;
+    if (cy >= top) st = cand;
+    else break;
+  }
+  const r = st.el.getBoundingClientRect();
+  const top = r.top - sr.top + scroller.scrollTop;
+  const left = r.left - sr.left + scroller.scrollLeft;
+  return {
+    pn: st.pn,
+    fy: clamp((cy - top) / Math.max(1, r.height), 0, 1),
+    fx: (cx - left) / Math.max(1, r.width),
+    dx,
+    dy,
+  };
+}
+
+function restoreViewPoint(pt, dx = pt.dx, dy = pt.dy) {
+  const st = pages.get(pt.pn);
+  if (!st) return;
+  const sr = scroller.getBoundingClientRect();
+  const r = st.el.getBoundingClientRect();
+  const top = r.top - sr.top + scroller.scrollTop;
+  const left = r.left - sr.left + scroller.scrollLeft;
+  const maxY = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const maxX = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+  scroller.scrollTop = clamp(top + pt.fy * r.height - dy, 0, maxY);
+  scroller.scrollLeft = clamp(left + pt.fx * r.width - dx, 0, maxX);
+}
+
+function reflowScale() {
+  pagesEl.style.setProperty('--pw', `${(BASE_W * state.scale).toFixed(2)}px`);
+  updateZoomUI();
+  lastLayoutW = scroller.clientWidth;
+}
+
+function applyZoom(mode, { anchor = true, clientX = null, clientY = null, useReading = false } = {}) {
   if (mode) state.zoomMode = mode;
   if (!state.ready) return;
 
-  let anchorEl = null;
-  let frac = 0;
+  let pt = null;
   if (anchor && state.open) {
-    const st = pages.get(state.current);
-    if (st) {
-      const r = st.el.getBoundingClientRect();
-      const sr = scroller.getBoundingClientRect();
-      frac = clamp((sr.top - r.top) / Math.max(1, r.height), 0, 1);
-      anchorEl = st.el;
+    const sr = scroller.getBoundingClientRect();
+    // anchor on the reading line (same 35% line that decides the current page),
+    // not the very top edge — rotation / zoom then keeps the page you were on
+    const ax = clientX ?? sr.left + sr.width / 2;
+    const ay = clientY ?? sr.top + sr.height * 0.35;
+    if (useReading && reading) {
+      // relayout path: viewport geometry already changed, so use the reading spot
+      // recorded in the old layout instead of re-probing the resized viewport
+      pt = {
+        pn: reading.pn,
+        fy: reading.fy,
+        fx: 0.5,
+        dx: clamp(ax - sr.left, 0, scroller.clientWidth),
+        dy: clamp(ay - sr.top, 0, scroller.clientHeight),
+      };
+    } else {
+      pt = captureViewPoint(ax, ay);
     }
   }
 
   if (state.zoomMode !== 'custom') state.scale = fitScale(state.zoomMode);
   state.scale = clamp(state.scale, MIN_ZOOM, MAX_ZOOM);
 
-  pagesEl.style.setProperty('--pw', `${(BASE_W * state.scale).toFixed(2)}px`);
-  updateZoomUI();
-
-  if (anchorEl) {
-    scroller.scrollTop = Math.max(0, scrollTopOf(anchorEl) - frac * anchorEl.offsetHeight);
+  reflowScale();
+  if (pt) restoreViewPoint(pt);
+  let cur = updateReading();
+  if (pt && state.zoomMode === 'fit-page') {
+    // fit-page means the whole page; the reading-line anchor alone can leave the
+    // page's bottom below the fold, so center the current page in the viewport
+    const st = pages.get(cur);
+    const pageH = st.el.getBoundingClientRect().height;
+    const rawTop = scrollTopOf(st.el) - (scroller.clientHeight - pageH) / 2;
+    scroller.scrollTop = clamp(rawTop, 0, Math.max(0, scroller.scrollHeight - scroller.clientHeight));
+    cur = updateReading();
   }
+  if (!state.navTarget) setCurrent(cur);
   refreshNear();
 }
 
@@ -388,7 +487,8 @@ function setCurrent(pn, { hash = true } = {}) {
   if (pn === state.current) return;
 
   state.current = pn;
-  pageInput.value = String(pn);
+  // don't overwrite what the operator is typing if the page field has focus
+  if (document.activeElement !== pageInput) pageInput.value = String(pn);
   btnPrev.disabled = pn <= 1;
   btnNext.disabled = pn >= state.total;
 
@@ -396,8 +496,16 @@ function setCurrent(pn, { hash = true } = {}) {
     if (st.pn === pn) st.thumb.setAttribute('aria-current', 'true');
     else st.thumb.removeAttribute('aria-current');
   }
+  // scroll only the thumbnail list itself — scrollIntoView walks every ancestor and
+  // on mobile browsers that can shift the page scroller or the visual viewport
   const active = pages.get(pn)?.thumb;
-  if (active && state.sidebarOpen) active.scrollIntoView({ block: 'nearest' });
+  if (active && state.sidebarOpen) {
+    const tr = active.getBoundingClientRect();
+    const lr = thumbList.getBoundingClientRect();
+    const pad = 10;
+    if (tr.top < lr.top + pad) thumbList.scrollTop -= lr.top + pad - tr.top;
+    else if (tr.bottom > lr.bottom - pad) thumbList.scrollTop += tr.bottom - (lr.bottom - pad);
+  }
 
   if (hash) {
     try {
@@ -413,6 +521,9 @@ function goToPage(pn, { smooth = false } = {}) {
   const st = pages.get(pn);
   if (!st) return;
 
+  // smooth only for one- or two-page hops; a long slide through every page in between
+  // reads as the book flipping on its own, so long jumps land immediately
+  const dist = Math.abs(pn - state.current);
   const pageH = st.el.offsetHeight;
   const fits = pageH < scroller.clientHeight - 10;
   const rawTop = fits
@@ -425,6 +536,7 @@ function goToPage(pn, { smooth = false } = {}) {
 
   if (Math.abs(scroller.scrollTop - target) < 2) {
     finishNav();
+    updateReading();
     return;
   }
 
@@ -433,8 +545,25 @@ function goToPage(pn, { smooth = false } = {}) {
   clearTimeout(navTimer);
   navTimer = setTimeout(finishNav, 1400);
 
-  const useSmooth = smooth && !reduceMotion.matches;
+  const useSmooth = smooth && dist <= 2 && !reduceMotion.matches;
   scroller.scrollTo({ top: target, behavior: useSmooth ? 'smooth' : 'auto' });
+  if (!useSmooth) updateReading(); // scrollTo('auto') lands synchronously
+}
+
+/** Page/fraction currently sitting on the 35% reading line; also updates `reading`. */
+function updateReading() {
+  const sr = scroller.getBoundingClientRect();
+  const line = sr.top + sr.height * 0.35;
+  let cur = 1;
+  for (let pn = 1; pn <= state.total; pn++) {
+    const r = pages.get(pn).el.getBoundingClientRect();
+    if (r.top <= line) cur = pn;
+    else break;
+  }
+  if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) cur = state.total;
+  const cr = pages.get(cur).el.getBoundingClientRect();
+  reading = { pn: cur, fy: clamp((line - cr.top) / Math.max(1, cr.height), 0, 1) };
+  return cur;
 }
 
 let scrollRaf = 0;
@@ -443,22 +572,13 @@ function onScroll() {
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = 0;
     if (!state.ready || !state.open) return;
+    if (layoutPending) { pendingScroll = true; return; }
 
     if (state.navTarget) {
       if (Math.abs(scroller.scrollTop - state.navTop) <= 2) finishNav();
       else return; // scripted jump in flight
     }
-
-    const sr = scroller.getBoundingClientRect();
-    const line = sr.top + sr.height * 0.35;
-    let cur = 1;
-    for (let pn = 1; pn <= state.total; pn++) {
-      const r = pages.get(pn).el.getBoundingClientRect();
-      if (r.top <= line) cur = pn;
-      else break;
-    }
-    if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) cur = state.total;
-    setCurrent(cur);
+    setCurrent(updateReading());
   });
 }
 
@@ -485,18 +605,53 @@ function setSidebar(open, { relayout = true } = {}) {
 
 let layoutTimer = 0;
 function scheduleLayout() {
+  layoutPending = true;
   clearTimeout(layoutTimer);
-  layoutTimer = setTimeout(() => {
-    layoutTimer = 0;
-    if (!state.open || !state.ready || !scroller.clientWidth) return;
+  layoutTimer = setTimeout(runLayout, 150);
+}
 
-    const wasNarrow = state.narrow;
-    state.narrow = window.innerWidth <= 860;
-    if (wasNarrow !== state.narrow) setSidebar(!state.narrow, { relayout: false });
+function runLayout() {
+  layoutTimer = 0;
+  if (!state.open || !state.ready || !scroller.clientWidth) { layoutPending = false; pendingScroll = false; return; }
 
-    if (state.zoomMode !== 'custom') applyZoom(null, { anchor: true });
-    else { updateZoomUI(); refreshNear(); }
-  }, 170);
+  const wasNarrow = state.narrow;
+  state.narrow = window.innerWidth <= 860;
+  if (wasNarrow !== state.narrow) setSidebar(!state.narrow, { relayout: false });
+
+  const w = scroller.clientWidth;
+  const widthChanged = w !== lastLayoutW;
+  lastLayoutW = w;
+  const hadScroll = pendingScroll;
+  pendingScroll = false;
+
+  if (state.zoomMode !== 'custom') {
+    const fit = clamp(fitScale(state.zoomMode), MIN_ZOOM, MAX_ZOOM);
+    const drift = Math.abs(fit - state.scale) / Math.max(state.scale, 1e-6);
+    // Phones resize the viewport vertically constantly while scrolling (URL bar
+    // showing/hiding) and when the keyboard opens. If the fitted scale did not
+    // meaningfully change, do nothing to the layout or scroll position: writing
+    // either would interrupt momentum and snap the reader to a page top.
+    const urlBarNoise = coarsePointer.matches && !widthChanged && drift < 0.12;
+    if (drift > 0.0015 && !urlBarNoise) {
+      applyZoom(null, { anchor: true, useReading: true });
+    } else {
+      // pure height noise (URL bar / keyboard): keep the current page; only pick
+      // up scroll movement that happened while the relayout was pending
+      if (hadScroll) {
+        const cur = updateReading();
+        if (!state.navTarget) setCurrent(cur);
+      }
+      refreshNear();
+    }
+  } else {
+    updateZoomUI();
+    if (hadScroll || !reading) {
+      const cur = updateReading();
+      if (!state.navTarget) setCurrent(cur);
+    }
+    refreshNear();
+  }
+  layoutPending = false;
 }
 
 if ('ResizeObserver' in window) new ResizeObserver(scheduleLayout).observe(scroller);
@@ -587,18 +742,33 @@ thumbList.addEventListener('click', (e) => {
   if (state.narrow) setSidebar(false);
 });
 
+let pageInputDirty = false;
+function commitPageInput() {
+  const text = pageInput.value.trim();
+  const n = /^\d+$/.test(text) ? parseInt(text, 10) : NaN;
+  if (Number.isFinite(n) && n >= 1 && n <= state.total && n !== state.current) {
+    goToPage(n, { smooth: false });
+  }
+  pageInputDirty = false;
+  pageInput.value = String(state.current || 1);
+}
+
 pageForm.addEventListener('submit', (e) => {
   e.preventDefault();
-  const n = parseInt(pageInput.value, 10);
-  if (Number.isFinite(n)) {
-    pageInput.blur();
-    goToPage(n, { smooth: false });
-  } else {
-    pageInput.value = String(state.current);
-  }
+  commitPageInput();
+  pageInput.blur();
 });
-pageInput.addEventListener('focus', () => pageInput.select());
-pageInput.addEventListener('blur', () => { pageInput.value = String(state.current || 1); });
+pageInput.addEventListener('focus', () => {
+  pageInputDirty = false;
+  pageInput.select();
+});
+pageInput.addEventListener('input', () => { pageInputDirty = true; });
+// Mobile number pads often have no Go/Enter key, so tapping away commits a typed
+// page number instead of silently discarding it. Untouched field just re-syncs.
+pageInput.addEventListener('blur', () => {
+  if (pageInputDirty) commitPageInput();
+  else pageInput.value = String(state.current || 1);
+});
 
 /* fullscreen */
 if (!document.fullscreenEnabled) btnFull.hidden = true;
@@ -684,52 +854,107 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-/* ctrl / ⌘ + wheel (and trackpad pinch) zooms the page */
+/* ctrl / ⌘ + wheel (and trackpad pinch) zooms the page under the pointer */
 let wheelRaf = 0;
+let wheelPoint = null;
 scroller.addEventListener('wheel', (e) => {
   if (!e.ctrlKey && !e.metaKey) return;
   e.preventDefault();
+  wheelPoint = { x: e.clientX, y: e.clientY };
   state.scale = clamp(state.scale * Math.exp(-e.deltaY * 0.0022), MIN_ZOOM, MAX_ZOOM);
   state.zoomMode = 'custom';
   if (wheelRaf) return;
-  wheelRaf = requestAnimationFrame(() => { wheelRaf = 0; applyZoom('custom'); });
+  wheelRaf = requestAnimationFrame(() => {
+    wheelRaf = 0;
+    const p = wheelPoint;
+    wheelPoint = null;
+    applyZoom('custom', { clientX: p?.x, clientY: p?.y });
+  });
 }, { passive: false });
 
-/* two-finger pinch on touch screens */
-const touchPts = new Map();
+/* two-finger pinch on touch screens.
+   Uses touch events, which always report the complete live touch list — a finger
+   lifting outside the scroller can never leave a ghost point behind the way the
+   old pointer-map version could (a ghost point turned the next one-finger scroll
+   into a zoom). The pinch midpoint stays pinned to the same spot in the page. */
 let pinch = null;
 let pinchRaf = 0;
-scroller.addEventListener('pointerdown', (e) => {
-  if (e.pointerType !== 'touch') return;
-  touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (touchPts.size === 2) {
-    const [a, b] = [...touchPts.values()];
-    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, scale: state.scale };
-    cancelNav();
-  }
-});
-scroller.addEventListener('pointermove', (e) => {
-  if (!touchPts.has(e.pointerId)) return;
-  touchPts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (!pinch || touchPts.size < 2) return;
-  const [a, b] = [...touchPts.values()];
-  const d = Math.hypot(a.x - b.x, a.y - b.y);
-  const next = clamp(pinch.scale * (d / pinch.d), MIN_ZOOM, MAX_ZOOM);
-  if (Math.abs(next - state.scale) <= state.scale * 0.01) return;
-  state.scale = next;
-  state.zoomMode = 'custom';
-  if (pinchRaf) return;
-  pinchRaf = requestAnimationFrame(() => { pinchRaf = 0; if (pinch) applyZoom('custom'); });
-});
-function endTouch(e) {
-  if (!touchPts.delete(e.pointerId)) return;
-  if (touchPts.size < 2 && pinch) {
-    pinch = null;
-    applyZoom('custom');
-  }
+let pinchTarget = null;
+
+function pinchMetrics(a, b) {
+  return {
+    d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+    x: (a.clientX + b.clientX) / 2,
+    y: (a.clientY + b.clientY) / 2,
+  };
 }
-scroller.addEventListener('pointerup', endTouch);
-scroller.addEventListener('pointercancel', endTouch);
+
+function endPinch() {
+  if (!pinch) return;
+  pinch = null;
+  pinchTarget = null;
+  if (pinchRaf) { cancelAnimationFrame(pinchRaf); pinchRaf = 0; }
+  // settle back into fit-width when the pinch lands near it, so rotation keeps
+  // fitting (9% grace: the 6% deadband eats a little of the finger travel)
+  if (state.zoomMode === 'custom') {
+    const fit = fitScale('fit-width');
+    if (Math.abs(state.scale - fit) / fit < 0.09) applyZoom('fit-width', { anchor: true });
+  }
+  refreshNear();
+}
+
+scroller.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 2) {
+    cancelNav();
+    const m = pinchMetrics(e.touches[0], e.touches[1]);
+    pinch = { d: m.d, scale: state.scale, pt: captureViewPoint(m.x, m.y), active: false };
+    pinchTarget = null;
+  } else if (e.touches.length > 2) {
+    pinch = null;
+    pinchTarget = null;
+  }
+}, { passive: true });
+
+scroller.addEventListener('touchmove', (e) => {
+  if (!pinch || e.touches.length !== 2) return;
+  if (e.cancelable) e.preventDefault(); // stop the browser panning while pinching
+  const m = pinchMetrics(e.touches[0], e.touches[1]);
+  // deadband: a second finger brushing the glass during a thumb scroll must not
+  // start a zoom jolt — only a real spread/pinch (>6% finger-distance change) zooms
+  if (!pinch.active) {
+    if (Math.abs(m.d / pinch.d - 1) < 0.06) return;
+    pinch.active = true;
+    pinch.d = m.d;
+    pinch.scale = state.scale;
+    pinch.pt = captureViewPoint(m.x, m.y);
+    return;
+  }
+  pinchTarget = { scale: pinch.scale * (m.d / pinch.d), x: m.x, y: m.y };
+  if (pinchRaf) return;
+  pinchRaf = requestAnimationFrame(() => {
+    pinchRaf = 0;
+    const t = pinchTarget;
+    pinchTarget = null;
+    if (!pinch || !t) return;
+    const next = clamp(t.scale, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(next - state.scale) <= state.scale * 0.002) return;
+    state.scale = next;
+    state.zoomMode = 'custom';
+    reflowScale();
+    const sr = scroller.getBoundingClientRect();
+    restoreViewPoint(
+      pinch.pt,
+      clamp(t.x - sr.left, 0, scroller.clientWidth),
+      clamp(t.y - sr.top, 0, scroller.clientHeight),
+    );
+    setCurrent(updateReading());
+  });
+}, { passive: false });
+
+scroller.addEventListener('touchend', (e) => {
+  if (pinch && e.touches.length < 2) endPinch();
+}, { passive: true });
+scroller.addEventListener('touchcancel', () => { endPinch(); }, { passive: true });
 
 /* ═══════════════════════════════════════════════
    Boot
