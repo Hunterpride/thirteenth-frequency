@@ -16,7 +16,7 @@ public/                ← the published site (Render's Publish Directory)
   reader.css           all styling (dark navy / brass, responsive)
   reader.js            PDF.js reader: lazy page rendering, zoom, thumbnails, navigation
   assets/
-    story.pdf          the book (37 pages — copy of the story PDF)
+    story.pdf          the short-edition text (16 pages — copy of the story PDF)
     front-cover.jpg    front cover, 1654 px (rendered from the cover PDF, page 3)
     front-cover-860.jpg  860 px preview for the gate and phones
     favicon.svg        the three-circle mark
@@ -26,7 +26,7 @@ public/                ← the published site (Render's Publish Directory)
 ## How it behaves
 
 - **Cover gate (`/`)** — the front cover, title, tagline, blurb, "Open the book".
-- **Reader** — page 1 is the front cover, pages 2–38 are the 37 story pages.
+- **Reader** — page 1 is the front cover, pages 2–17 are the 16 story pages.
   - Continuous scroll like a PDF viewer; the page indicator, sidebar highlight and URL
     hash (`#p=12`) follow your position.
   - Toolbar: back to cover, pages panel, prev/next, page-number jump, zoom −/+, fit
@@ -89,6 +89,9 @@ Publish Directory: `public` → **Create Static Site**.
 
 ## Editing the book later
 
+- **Source PDFs** (repo root): `The_Thirteenth_Frequency_Short_Class7_Edition.pdf` is the
+  current 16-page text (copied to `public/assets/story.pdf`);
+  `Three_Part_Cover_Print_A4_300dpi.pdf` is the back/spine/front cover (page 3 → front cover).
 - **Change the text:** replace `public/assets/story.pdf` with the new PDF. The reader
   reads the page count at load, so the page total, thumbnails and navigation update
   automatically. (Use an A4-sized PDF so the pages keep the same proportions.)
